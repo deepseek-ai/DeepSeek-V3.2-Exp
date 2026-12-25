@@ -571,7 +571,7 @@ class MLA(nn.Module):
         kv = (kv_fp8.view(-1, block_size).float() * kv_scale.view(-1, 1)).to(kv.dtype).view_as(kv)
         self.kv_cache[:bsz, start_pos:end_pos] = kv
         self.pe_cache[:bsz, start_pos:end_pos] = k_pe.squeeze(2)
-        if mask is not None:    # MHA prefill
+        if mask is not None and start_pos == 0:    # MHA for the initial prompt
             q = torch.cat([q_nope, q_pe], dim=-1)
             kv = self.wkv_b(kv)
             kv = kv.view(bsz, seqlen, self.n_local_heads, self.qk_nope_head_dim + self.v_head_dim)
@@ -587,7 +587,7 @@ class MLA(nn.Module):
 
             scores = scores.softmax(dim=-1)
             x = torch.einsum("bsht,bthd->bshd", scores, v)
-        else:                   # MQA decode
+        else:                   # MQA for cached chunks and single-token decoding
             if self.dequant_wkv_b is None and self.wkv_b.scale is not None:
                 self.dequant_wkv_b = weight_dequant(self.wkv_b.weight, self.wkv_b.scale)
             wkv_b = self.wkv_b.weight if self.dequant_wkv_b is None else self.dequant_wkv_b
@@ -598,7 +598,10 @@ class MLA(nn.Module):
 
             # indexer
             topk_indices = self.indexer(x, qr, start_pos, freqs_cis, mask)
-            index_mask = torch.full((bsz, 1, end_pos), float("-inf"), device=x.device).scatter_(-1, topk_indices, 0)
+            index_mask = torch.full((bsz, seqlen, end_pos), float("-inf"), device=x.device).scatter_(-1, topk_indices, 0)
+            if mask is not None:
+                # Top-k can include masked positions when fewer than k keys are visible.
+                index_mask += mask
             scores += index_mask.unsqueeze(2)
 
             scores = scores.softmax(dim=-1)
@@ -900,7 +903,10 @@ class Transformer(nn.Module):
         """
         seqlen = tokens.size(1)
         freqs_cis = self.freqs_cis[start_pos:start_pos+seqlen]
-        mask = torch.full((seqlen, seqlen), float("-inf"), device=tokens.device).triu_(1) if seqlen > 1 else None
+        mask = None
+        if seqlen > 1:
+            mask = torch.full((seqlen, start_pos + seqlen), float("-inf"), device=tokens.device)
+            mask.triu_(start_pos + 1)
         h, residual = self.embed(tokens), None
         for layer in self.layers:
             h, residual = layer(h, residual, start_pos, freqs_cis, mask)
